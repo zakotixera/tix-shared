@@ -1,0 +1,24 @@
+# Binaries and build artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+bin/
+dist/
+
+# Test binary and coverage outputs
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Go workspace override
+go.work
+go.work.sum
+
+# IDE and OS artifacts
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
