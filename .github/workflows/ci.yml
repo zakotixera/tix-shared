@@ -1,0 +1,167 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-security:
+    name: Lint, Architecture & Vulnerability Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+
+      - name: Verify pure-stdlib zero-dependency contract
+        run: |
+          go mod verify
+          if grep -Eq '^[[:space:]]*require([[:space:]]|\()' go.mod; then
+            echo "Error: go.mod contains external dependencies"
+            exit 1
+          fi
+
+      - name: Enforce AST 5-layer DAG, CGO-free purity & DTO credential safety
+        env:
+          CGO_ENABLED: '0'
+        run: go test -v -count=1 -run '^TestArchitecture' .
+
+      - name: Run golangci-lint v2
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.1
+
+      - name: Run staticcheck
+        env:
+          CGO_ENABLED: '0'
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+
+      - name: Run govulncheck
+        env:
+          CGO_ENABLED: '0'
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  test:
+    name: Go ${{ matrix.go }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.24.x', '1.25.x', '1.26.x']
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        exclude:
+          - go: '1.24.x'
+            os: windows-latest
+          - go: '1.24.x'
+            os: macos-latest
+          - go: '1.25.x'
+            os: windows-latest
+          - go: '1.25.x'
+            os: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+
+      - name: Verify gofmt -s formatting
+        shell: bash
+        run: |
+          unformatted="$(gofmt -s -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        env:
+          CGO_ENABLED: '0'
+        run: go vet ./...
+
+      - name: Run unit tests (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: '0'
+        run: go test -v -count=1 ./...
+
+      - name: Run race detector tests
+        if: matrix.os != 'windows-latest'
+        run: go test -race -count=1 ./...
+
+  cross-compile:
+    name: Pure-Go Cross-Compile (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: windows
+            goarch: amd64
+          - goos: windows
+            goarch: arm64
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+
+      - name: Cross-build with CGO_ENABLED=0
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go build ./...
+
+  gate:
+    if: ${{ always() }}
+    needs: [lint-and-security, test, cross-compile]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all checks to succeed
+        run: |
+          if [ "${{ needs.lint-and-security.result }}" != "success" ] || \
+             [ "${{ needs.test.result }}" != "success" ] || \
+             [ "${{ needs.cross-compile.result }}" != "success" ]; then
+            echo "One or more required jobs failed: lint=${{ needs.lint-and-security.result }}, test=${{ needs.test.result }}, cross-compile=${{ needs.cross-compile.result }}"
+            exit 1
+          fi
