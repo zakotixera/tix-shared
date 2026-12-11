@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zakotixera/tix-shared/acl"
+	"github.com/zakotixera/tix-shared/codec"
 	"github.com/zakotixera/tix-shared/errx"
 	"github.com/zakotixera/tix-shared/httpx"
 	"github.com/zakotixera/tix-shared/secret"
@@ -65,7 +65,7 @@ func checkJSONUpstreamCode(channel string, body []byte, okCodes ...string) error
 	if strings.TrimSpace(string(body)) == "" || !json.Valid(body) {
 		return nil
 	}
-	var env acl.RawEnvelope
+	var env codec.RawEnvelope
 	if err := json.Unmarshal(body, &env); err != nil {
 		return errx.Wrap(err, errx.CodeInternal, "notify: parse upstream JSON envelope")
 	}

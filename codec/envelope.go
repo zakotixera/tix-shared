@@ -1,15 +1,39 @@
-package acl
+package codec
 
 import (
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
 	"github.com/zakotixera/tix-shared/clock"
 	"github.com/zakotixera/tix-shared/errx"
-	"github.com/zakotixera/tix-shared/httpx"
 )
+
+// HTTPResponse abstracts an upstream HTTP exchange (satisfied directly by *httpx.Response
+// and RawHTTPResponse) so codec remains transport-independent in Layer 1.
+type HTTPResponse interface {
+	HTTPStatusCode() int
+	HTTPHeaders() http.Header
+	HTTPBody() []byte
+	HTTPTimings() (sentAt, receivedAt time.Time)
+}
+
+// RawHTTPResponse is a plain value carrier implementing HTTPResponse for standalone tests
+// or non-httpx callers.
+type RawHTTPResponse struct {
+	StatusCode int
+	Headers    http.Header
+	Body       []byte
+	SentAt     time.Time
+	ReceivedAt time.Time
+}
+
+func (r RawHTTPResponse) HTTPStatusCode() int                         { return r.StatusCode }
+func (r RawHTTPResponse) HTTPHeaders() http.Header                    { return r.Headers }
+func (r RawHTTPResponse) HTTPBody() []byte                            { return r.Body }
+func (r RawHTTPResponse) HTTPTimings() (sentAt, receivedAt time.Time) { return r.SentAt, r.ReceivedAt }
 
 // RawEnvelope normalizes the diverse top-level JSON wrappers returned across
 // Chinese and global ticket/shop/IM platforms ({code, errno, errcode, status, msg, message, errmsg, data, result}).
@@ -84,7 +108,7 @@ type CodeRule struct {
 }
 
 // CodeBook translates raw upstream HTTP responses and JSON envelopes for one platform
-// into clean domain payloads or normalized *errx.Error values.
+// into clean domain payloads or normalized *errx.Error values (anti-corruption boundary).
 type CodeBook struct {
 	Platform     string
 	SuccessCodes []string
@@ -93,7 +117,7 @@ type CodeBook struct {
 	Drift        *DriftCollector
 }
 
-// NewCodeBook constructs a platform ACL CodeBook (defaulting SuccessCodes to {"0", "200", "ok", "OK", ""}).
+// NewCodeBook constructs a platform CodeBook (defaulting SuccessCodes to {"0", "200", "ok", "OK", "success", "SUCCESS", ""}).
 func NewCodeBook(platform string, drift *DriftCollector) *CodeBook {
 	return &CodeBook{
 		Platform:     platform,
@@ -117,31 +141,35 @@ func (cb *CodeBook) AddRule(r CodeRule) *CodeBook {
 // UnwrapEnvelope inspects response headers, parses the top-level JSON envelope,
 // translates any upstream business/risk error into *errx.Error, and decodes the
 // inner data payload into DomainDTO on success.
-func UnwrapEnvelope[DomainDTO any](cb *CodeBook, endpoint string, resp *httpx.Response) (DomainDTO, error) {
+func UnwrapEnvelope[DomainDTO any](cb *CodeBook, endpoint string, resp HTTPResponse) (DomainDTO, error) {
 	var zero DomainDTO
-	if resp == nil {
-		return zero, errx.New(errx.CodeUnavailable, "acl: nil upstream HTTP response")
+	if isNilHTTPResponse(resp) {
+		return zero, errx.New(errx.CodeUnavailable, "codec: nil upstream HTTP response")
 	}
 
-	if hdrErr := cb.evaluateHeaders(endpoint, resp.Headers); hdrErr != nil {
+	headers := resp.HTTPHeaders()
+	statusCode := resp.HTTPStatusCode()
+	body := resp.HTTPBody()
+
+	if hdrErr := cb.evaluateHeaders(endpoint, headers); hdrErr != nil {
 		return zero, hdrErr
 	}
 
 	var env RawEnvelope
-	if err := json.Unmarshal(resp.Body, &env); err != nil {
-		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusPreconditionFailed {
+	if err := json.Unmarshal(body, &env); err != nil {
+		if statusCode == http.StatusForbidden || statusCode == http.StatusPreconditionFailed {
 			return zero, errx.New(errx.CodeProxyBlocked, "upstream WAF/CDN non-JSON block response").
-				WithPlatform(cb.Platform, http.StatusText(resp.StatusCode)).
+				WithPlatform(cb.Platform, http.StatusText(statusCode)).
 				WithOp(endpoint)
 		}
-		return zero, errx.Wrap(err, errx.CodePlatformRejected, "acl: malformed upstream JSON envelope").
+		return zero, errx.Wrap(err, errx.CodePlatformRejected, "codec: malformed upstream JSON envelope").
 			WithPlatform(cb.Platform, "").
 			WithOp(endpoint)
 	}
 
 	upCode := env.EffectiveCode()
-	if !cb.isSuccess(resp.StatusCode, upCode) {
-		return zero, cb.translateError(endpoint, resp.StatusCode, upCode, env.EffectiveMessage())
+	if !cb.isSuccess(statusCode, upCode) {
+		return zero, cb.translateError(endpoint, statusCode, upCode, env.EffectiveMessage())
 	}
 
 	payload := env.Payload()
@@ -149,8 +177,8 @@ func UnwrapEnvelope[DomainDTO any](cb *CodeBook, endpoint string, resp *httpx.Re
 		return zero, nil
 	}
 	var out DomainDTO
-	if err := json.Unmarshal(payload, &out); err != nil {
-		return zero, errx.Wrap(err, errx.CodeInternal, "acl: failed to decode upstream data payload").
+	if decodeErr := json.Unmarshal(payload, &out); decodeErr != nil {
+		return zero, errx.Wrap(decodeErr, errx.CodeInternal, "codec: failed to decode upstream data payload").
 			WithPlatform(cb.Platform, upCode).
 			WithOp(endpoint)
 	}
@@ -245,7 +273,6 @@ func (cb *CodeBook) translateError(endpoint string, httpStatus int, upCode, upMs
 		}
 	}
 
-	// Unmapped business code -> record contract drift and return safe CodePlatformRejected.
 	if cb.Drift != nil {
 		cb.Drift.Record(DriftAnomaly{
 			Platform: cb.Platform,
@@ -266,13 +293,18 @@ func (cb *CodeBook) translateError(endpoint string, httpStatus int, upCode, upMs
 }
 
 // ExtractServerClockSample parses the standard HTTP `Date` response header along
-// with httpx.Response local send/receive timestamps into a clock.Sample so passive
-// catalog/prepare traffic continuously calibrates clock.SyncedClock.
-func ExtractServerClockSample(resp *httpx.Response) (clock.Sample, bool) {
-	if resp == nil || resp.Headers == nil || resp.SentAt.IsZero() || resp.ReceivedAt.IsZero() {
+// with local send/receive timestamps into a clock.Sample so passive catalog/prepare
+// traffic continuously calibrates clock.SyncedClock.
+func ExtractServerClockSample(resp HTTPResponse) (clock.Sample, bool) {
+	if isNilHTTPResponse(resp) {
 		return clock.Sample{}, false
 	}
-	rawDate := strings.TrimSpace(resp.Headers.Get("Date"))
+	headers := resp.HTTPHeaders()
+	sentAt, recvAt := resp.HTTPTimings()
+	if headers == nil || sentAt.IsZero() || recvAt.IsZero() {
+		return clock.Sample{}, false
+	}
+	rawDate := strings.TrimSpace(headers.Get("Date"))
 	if rawDate == "" {
 		return clock.Sample{}, false
 	}
@@ -280,16 +312,24 @@ func ExtractServerClockSample(resp *httpx.Response) (clock.Sample, bool) {
 	if err != nil {
 		return clock.Sample{}, false
 	}
-	rtt := resp.ReceivedAt.Sub(resp.SentAt)
+	rtt := recvAt.Sub(sentAt)
 	if rtt < 0 {
 		rtt = 0
 	}
-	midpoint := resp.SentAt.Add(rtt / 2)
+	midpoint := sentAt.Add(rtt / 2)
 	return clock.Sample{
-		LocalSend:  resp.SentAt,
+		LocalSend:  sentAt,
 		ServerTime: serverTime.UTC(),
-		LocalRecv:  resp.ReceivedAt,
+		LocalRecv:  recvAt,
 		RTT:        rtt,
 		Offset:     serverTime.UTC().Sub(midpoint),
 	}, true
+}
+
+func isNilHTTPResponse(resp HTTPResponse) bool {
+	if resp == nil {
+		return true
+	}
+	rv := reflect.ValueOf(resp)
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
 }

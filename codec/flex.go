@@ -1,9 +1,4 @@
-// Package acl implements an Anti-Corruption Layer that insulates the tix
-// domain model from inconsistent upstream ticket/shop platform wire formats
-// (polymorphic JSON types, PHP empty-array-as-object quirks, double-encoded
-// JSON strings, mixed timestamp/money formats, HTTP 200 business error codes,
-// risk-voucher headers, and silent upstream schema drift).
-package acl
+package codec
 
 import (
 	"bytes"
@@ -66,16 +61,16 @@ func (n *FlexInt64) UnmarshalJSON(data []byte) error {
 			*n = 0
 			return nil
 		}
-		v, err := strconv.ParseInt(str, 10, 64)
-		if err != nil {
-			return fmt.Errorf("acl: invalid FlexInt64 string %q: %w", str, err)
+		v, parseErr := strconv.ParseInt(str, 10, 64)
+		if parseErr != nil {
+			return fmt.Errorf("codec: invalid FlexInt64 string %q: %w", str, parseErr)
 		}
 		*n = FlexInt64(v)
 		return nil
 	}
 	var v int64
 	if err := json.Unmarshal(trimmed, &v); err != nil {
-		return fmt.Errorf("acl: invalid FlexInt64 %s: %w", string(trimmed), err)
+		return fmt.Errorf("codec: invalid FlexInt64 %s: %w", string(trimmed), err)
 	}
 	*n = FlexInt64(v)
 	return nil
@@ -107,7 +102,7 @@ func (b *FlexBool) UnmarshalJSON(data []byte) error {
 		*b = false
 		return nil
 	default:
-		return fmt.Errorf("acl: invalid FlexBool %s", string(trimmed))
+		return fmt.Errorf("codec: invalid FlexBool %s", string(trimmed))
 	}
 }
 
@@ -120,7 +115,7 @@ func (b *FlexBool) parseString(raw string) error {
 		*b = true
 		return nil
 	default:
-		return fmt.Errorf("acl: invalid FlexBool string %q", raw)
+		return fmt.Errorf("codec: invalid FlexBool string %q", raw)
 	}
 }
 
@@ -150,16 +145,16 @@ func (ft *FlexTime) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(trimmed, &s); err != nil {
 			return err
 		}
-		parsed, err := ParseUpstreamTime(s, DefaultUpstreamZone)
-		if err != nil {
-			return err
+		parsed, parseErr := ParseUpstreamTime(s, DefaultUpstreamZone)
+		if parseErr != nil {
+			return parseErr
 		}
 		ft.Time = parsed
 		return nil
 	}
 	var num int64
 	if err := json.Unmarshal(trimmed, &num); err != nil {
-		return fmt.Errorf("acl: invalid FlexTime %s: %w", string(trimmed), err)
+		return fmt.Errorf("codec: invalid FlexTime %s: %w", string(trimmed), err)
 	}
 	ft.Time = epochToUTC(num)
 	return nil
@@ -197,7 +192,7 @@ func ParseUpstreamTime(raw string, fallbackZone *time.Location) (time.Time, erro
 			return t.UTC(), nil
 		}
 	}
-	return time.Time{}, errx.Errorf(errx.CodeInvalidArgument, "acl: unrecognized upstream timestamp %q", raw)
+	return time.Time{}, errx.Errorf(errx.CodeInvalidArgument, "codec: unrecognized upstream timestamp %q", raw)
 }
 
 func epochToUTC(v int64) time.Time {
@@ -295,8 +290,8 @@ func (e *EmbeddedJSON[T]) UnmarshalJSON(data []byte) error {
 			e.Valid = false
 			return nil
 		}
-		if err := json.Unmarshal([]byte(innerTrimmed), &e.Val); err != nil {
-			return err
+		if unmarshalErr := json.Unmarshal([]byte(innerTrimmed), &e.Val); unmarshalErr != nil {
+			return unmarshalErr
 		}
 		e.Valid = true
 		return nil
@@ -312,7 +307,7 @@ func (e *EmbeddedJSON[T]) UnmarshalJSON(data []byte) error {
 // into an exact minor-unit money.Money using pure integer arithmetic without float64 rounding.
 func ParseDecimalMoney(raw string, currency money.Currency) (money.Money, error) {
 	if !currency.Valid() {
-		return money.Money{}, errx.Errorf(errx.CodeInvalidArgument, "acl: invalid currency %q", currency)
+		return money.Money{}, errx.Errorf(errx.CodeInvalidArgument, "codec: invalid currency %q", currency)
 	}
 	s := strings.TrimSpace(raw)
 	s = strings.TrimPrefix(s, "¥")
@@ -321,7 +316,7 @@ func ParseDecimalMoney(raw string, currency money.Currency) (money.Money, error)
 	s = strings.ReplaceAll(s, ",", "")
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return money.Money{}, errx.New(errx.CodeInvalidArgument, "acl: empty monetary string")
+		return money.Money{}, errx.New(errx.CodeInvalidArgument, "codec: empty monetary string")
 	}
 
 	sign := int64(1)
@@ -333,13 +328,13 @@ func ParseDecimalMoney(raw string, currency money.Currency) (money.Money, error)
 		s = s[1:]
 	}
 	if s == "" {
-		return money.Money{}, errx.Errorf(errx.CodeInvalidArgument, "acl: invalid monetary string %q", raw)
+		return money.Money{}, errx.Errorf(errx.CodeInvalidArgument, "codec: invalid monetary string %q", raw)
 	}
 
 	decimals := currency.Decimals()
 	parts := strings.Split(s, ".")
 	if len(parts) > 2 {
-		return money.Money{}, errx.Errorf(errx.CodeInvalidArgument, "acl: malformed monetary string %q", raw)
+		return money.Money{}, errx.Errorf(errx.CodeInvalidArgument, "codec: malformed monetary string %q", raw)
 	}
 
 	majorStr := parts[0]
@@ -348,7 +343,7 @@ func ParseDecimalMoney(raw string, currency money.Currency) (money.Money, error)
 	}
 	major, err := strconv.ParseInt(majorStr, 10, 64)
 	if err != nil || major < 0 {
-		return money.Money{}, errx.Errorf(errx.CodeInvalidArgument, "acl: invalid major units in %q", raw)
+		return money.Money{}, errx.Errorf(errx.CodeInvalidArgument, "codec: invalid major units in %q", raw)
 	}
 
 	fracStr := ""
@@ -356,11 +351,10 @@ func ParseDecimalMoney(raw string, currency money.Currency) (money.Money, error)
 		fracStr = parts[1]
 	}
 	if len(fracStr) > decimals {
-		// Allow trailing zeros beyond currency decimals (e.g. "68.500"), reject non-zero truncation.
 		extra := fracStr[decimals:]
 		if strings.Trim(extra, "0") != "" {
 			return money.Money{}, errx.Errorf(errx.CodeInvalidArgument,
-				"acl: fractional precision in %q exceeds %d decimals for %s", raw, decimals, currency)
+				"codec: fractional precision in %q exceeds %d decimals for %s", raw, decimals, currency)
 		}
 		fracStr = fracStr[:decimals]
 	}
@@ -374,9 +368,10 @@ func ParseDecimalMoney(raw string, currency money.Currency) (money.Money, error)
 	}
 	minor := int64(0)
 	if fracStr != "" {
-		minor, err = strconv.ParseInt(fracStr, 10, 64)
-		if err != nil || minor < 0 {
-			return money.Money{}, errx.Errorf(errx.CodeInvalidArgument, "acl: invalid minor units in %q", raw)
+		var minorErr error
+		minor, minorErr = strconv.ParseInt(fracStr, 10, 64)
+		if minorErr != nil || minor < 0 {
+			return money.Money{}, errx.Errorf(errx.CodeInvalidArgument, "codec: invalid minor units in %q", raw)
 		}
 	}
 

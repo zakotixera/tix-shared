@@ -68,7 +68,7 @@ test:
 test-v:
     CGO_ENABLED=0 go test -v -count=1 ./...
 
-# Run unit tests for a single package tree (e.g. `just test-pkg acl`)
+# Run unit tests for a single package tree (e.g. `just test-pkg codec`)
 test-pkg pkg:
     CGO_ENABLED=0 go test -v -count=1 ./{{pkg}}/...
 

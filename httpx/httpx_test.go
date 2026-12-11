@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zakotixera/tix-shared/clock"
+	"github.com/zakotixera/tix-shared/codec"
 	"github.com/zakotixera/tix-shared/errx"
 	"github.com/zakotixera/tix-shared/resilience"
 	"github.com/zakotixera/tix-shared/secret"
@@ -123,5 +124,38 @@ func TestProxyPoolStickyAndCooldown(t *testing.T) {
 	fc.Advance(31 * time.Second)
 	if _, err := pool.Select("acc_fixed"); err != nil {
 		t.Fatalf("expected proxy recovery after cooldown, got %v", err)
+	}
+}
+
+func TestClientGzipDecompressionFormBodyAndCodecUnwrap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
+			t.Errorf("expected form content-type, got %q", r.Header.Get("Content-Type"))
+		}
+		gz, _ := codec.CompressGzip([]byte(`{"code":0,"data":{"token":"prep_777"}}`))
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(gz)
+	}))
+	defer srv.Close()
+
+	cli := NewClient(ClientOptions{Platform: "bilishow"})
+	resp, err := cli.Do(context.Background(), Request{
+		Method:   http.MethodPost,
+		URL:      srv.URL + "/prepare",
+		Headers:  map[string]string{"Accept-Encoding": "gzip, deflate"},
+		FormBody: map[string]string{"project_id": "1006027"},
+	})
+	if err != nil {
+		t.Fatalf("cli.Do: %v", err)
+	}
+
+	type prepData struct {
+		Token string `json:"token"`
+	}
+	cb := codec.NewCodeBook("bilishow", nil)
+	parsed, err := codec.UnwrapEnvelope[prepData](cb, "order.prepare", resp)
+	if err != nil || parsed.Token != "prep_777" {
+		t.Fatalf("codec.UnwrapEnvelope via *httpx.Response failed: %+v err=%v", parsed, err)
 	}
 }

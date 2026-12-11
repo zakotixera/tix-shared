@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/zakotixera/tix-shared/clock"
+	"github.com/zakotixera/tix-shared/codec"
 	"github.com/zakotixera/tix-shared/ctxmeta"
 	"github.com/zakotixera/tix-shared/errx"
 	"github.com/zakotixera/tix-shared/resilience"
@@ -40,13 +41,15 @@ type Request struct {
 	Headers       map[string]string
 	Body          []byte
 	JSONBody      any
+	FormBody      any
 	Session       *SessionJar
 	Profile       *DeviceProfile
 	Signer        Signer
 	PropagateMeta bool
 }
 
-// Response captures a bounded, decoded HTTP response together with timing telemetry.
+// Response captures a bounded, decoded HTTP response together with timing telemetry
+// and satisfies codec.HTTPResponse directly for anti-corruption envelope unwrapping.
 type Response struct {
 	StatusCode int
 	Headers    http.Header
@@ -55,6 +58,11 @@ type Response struct {
 	ReceivedAt time.Time
 	RTT        time.Duration
 }
+
+func (r *Response) HTTPStatusCode() int                         { return r.StatusCode }
+func (r *Response) HTTPHeaders() http.Header                    { return r.Headers }
+func (r *Response) HTTPBody() []byte                            { return r.Body }
+func (r *Response) HTTPTimings() (sentAt, receivedAt time.Time) { return r.SentAt, r.ReceivedAt }
 
 // ClientOptions configures an httpx.Client.
 type ClientOptions struct {
@@ -117,14 +125,21 @@ func NewClient(opts ClientOptions) *Client {
 // signer, session jar, and response size guard.
 func (c *Client) Do(ctx context.Context, req Request) (*Response, error) {
 	bodyBytes := req.Body
-	isJSON := false
+	contentType := ""
 	if req.JSONBody != nil {
-		encoded, err := json.Marshal(req.JSONBody)
+		encoded, err := codec.MarshalJSONNoEscape(req.JSONBody)
 		if err != nil {
 			return nil, errx.Wrap(err, errx.CodeInvalidArgument, "httpx: marshal JSON request body")
 		}
 		bodyBytes = encoded
-		isJSON = true
+		contentType = "application/json"
+	} else if req.FormBody != nil {
+		encoded, err := codec.MarshalForm(req.FormBody)
+		if err != nil {
+			return nil, errx.Wrap(err, errx.CodeInvalidArgument, "httpx: marshal form request body")
+		}
+		bodyBytes = encoded
+		contentType = "application/x-www-form-urlencoded"
 	}
 
 	policy := resilience.RetryPolicy{MaxAttempts: 1}
@@ -142,7 +157,7 @@ func (c *Client) Do(ctx context.Context, req Request) (*Response, error) {
 		var resp *Response
 		runOnce := func() error {
 			var err error
-			resp, err = c.doSingle(attemptCtx, req, bodyBytes, isJSON)
+			resp, err = c.doSingle(attemptCtx, req, bodyBytes, contentType)
 			return err
 		}
 
@@ -159,7 +174,7 @@ func (c *Client) Do(ctx context.Context, req Request) (*Response, error) {
 	})
 }
 
-func (c *Client) doSingle(ctx context.Context, spec Request, bodyBytes []byte, isJSON bool) (*Response, error) {
+func (c *Client) doSingle(ctx context.Context, spec Request, bodyBytes []byte, contentType string) (*Response, error) {
 	method := spec.Method
 	if method == "" {
 		method = http.MethodGet
@@ -192,8 +207,8 @@ func (c *Client) doSingle(ctx context.Context, spec Request, bodyBytes []byte, i
 		return nil, errx.Wrap(err, errx.CodeInvalidArgument, "httpx: build request")
 	}
 
-	if isJSON {
-		httpReq.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		httpReq.Header.Set("Content-Type", contentType)
 	}
 	for k, v := range spec.Headers {
 		httpReq.Header.Set(k, v)
@@ -261,6 +276,14 @@ func (c *Client) doSingle(ctx context.Context, spec Request, bodyBytes []byte, i
 	}
 	if int64(len(respBody)) > c.opts.MaxBodyBytes {
 		return nil, errx.Errorf(errx.CodePlatformRejected, "httpx: response exceeded %d byte safety limit", c.opts.MaxBodyBytes)
+	}
+	if ce := rawResp.Header.Get("Content-Encoding"); ce != "" {
+		decodedBody, decErr := codec.DecompressHTTPBody(ce, respBody, c.opts.MaxBodyBytes)
+		if decErr != nil {
+			span.RecordError(decErr)
+			return nil, decErr
+		}
+		respBody = decodedBody
 	}
 
 	c.reqCnt.Add(1, telemetry.KV("status", fmt.Sprintf("%d", rawResp.StatusCode)))

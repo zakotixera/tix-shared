@@ -28,7 +28,8 @@ var packageLayers = map[string]int{
 	"money":   0,
 	"secret":  0,
 
-	// Layer 1: Observability, Config, Auth, Idempotency, Audit, Flags, Lifecycle & Resilience
+	// Layer 1: Codec (with merged ACL), Observability, Config, Auth, Idempotency, Audit, Flags, Lifecycle & Resilience
+	"codec":       1,
 	"ctxmeta":     1,
 	"logx":        1,
 	"telemetry":   1,
@@ -41,9 +42,8 @@ var packageLayers = map[string]int{
 	"feature":     1,
 	"lifecycle":   1,
 
-	// Layer 2: Anti-Corruption Layer, HTTP SDK Runtime & Wire Protocol
+	// Layer 2: HTTP SDK Runtime & Wire Protocol
 	"httpx":    2,
-	"acl":      2,
 	"protocol": 2,
 
 	// Layer 3: Pure Domain Models (must NEVER import Layer 2 transport or Layer 4 SPI/UI)
@@ -150,9 +150,9 @@ func TestArchitectureLayeredDAGNoCGOAndDocComments(t *testing.T) {
 					t.Errorf("upward layer violation in %s: %q (Layer %d) imports %q (Layer %d)",
 						path, relDir, srcLayer, targetPkg, dstLayer)
 				}
-				if srcLayer == 3 && dstLayer == 2 {
-					t.Errorf("domain purity violation in %s: domain package %q (Layer 3) must not import transport/ACL package %q (Layer 2)",
-						path, relDir, targetPkg)
+				if srcLayer == 3 && dstLayer != 0 && dstLayer != 3 {
+					t.Errorf("domain purity violation in %s: domain package %q (Layer 3) must only import Layer 0 primitives or Layer 3 domain models, found %q (Layer %d)",
+						path, relDir, targetPkg, dstLayer)
 				}
 			}
 		}

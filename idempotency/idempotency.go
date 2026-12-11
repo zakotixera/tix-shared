@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zakotixera/tix-shared/clock"
+	"github.com/zakotixera/tix-shared/codec"
 	"github.com/zakotixera/tix-shared/errx"
 	"github.com/zakotixera/tix-shared/id"
 )
@@ -58,9 +59,9 @@ func DeriveOrderKey(tenantID, taskID, accountID id.ID, skuExternalID string, qua
 	return "idem_" + hex.EncodeToString(sum[:16])
 }
 
-// Fingerprint computes a canonical SHA-256 hex digest over JSON-marshaled params.
+// Fingerprint computes a canonical key-sorted SHA-256 hex digest over params.
 func Fingerprint(params any) (string, error) {
-	b, err := json.Marshal(params)
+	b, err := codec.MarshalCanonicalJSON(params)
 	if err != nil {
 		return "", errx.Wrap(err, errx.CodeInvalidArgument, "idempotency: marshal fingerprint params")
 	}

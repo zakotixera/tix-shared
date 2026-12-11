@@ -1,15 +1,111 @@
-package acl
+package codec
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/zakotixera/tix-shared/errx"
-	"github.com/zakotixera/tix-shared/httpx"
 	"github.com/zakotixera/tix-shared/money"
 )
+
+func TestJSONNoEscapeStrictAndCanonicalJSON(t *testing.T) {
+	payload := map[string]any{
+		"z_url": "https://pay.bilibili.com/cashier?a=1&b=2",
+		"a_num": 42,
+		"m_nested": map[string]any{
+			"k2": "v2",
+			"k1": "v1",
+		},
+	}
+
+	raw, err := MarshalJSONNoEscape(payload)
+	if err != nil {
+		t.Fatalf("MarshalJSONNoEscape: %v", err)
+	}
+	if strings.Contains(string(raw), `\u0026`) {
+		t.Fatalf("expected unescaped '&' in cashier URL, got %s", string(raw))
+	}
+
+	canon, err := MarshalCanonicalJSON(payload)
+	if err != nil {
+		t.Fatalf("MarshalCanonicalJSON: %v", err)
+	}
+	wantCanon := `{"a_num":42,"m_nested":{"k1":"v1","k2":"v2"},"z_url":"https://pay.bilibili.com/cashier?a=1&b=2"}`
+	if string(canon) != wantCanon {
+		t.Fatalf("canonical JSON = %s, want %s", string(canon), wantCanon)
+	}
+
+	type strictCfg struct {
+		Host string `json:"host"`
+	}
+	if _, strictErr := UnmarshalStrict[strictCfg]([]byte(`{"host":"ok","typo_field":1}`)); !errx.IsCode(strictErr, errx.CodeInvalidArgument) {
+		t.Fatalf("expected StrictJSON unknown-field error, got %v", strictErr)
+	}
+}
+
+func TestFormEncodingCompressionAndNDJSON(t *testing.T) {
+	type wbiQuery struct {
+		ProjectID int64  `form:"project_id"`
+		ScreenID  int64  `form:"screen_id"`
+		Count     int    `form:"count"`
+		EmptyOpt  string `form:"empty_opt,omitempty"`
+		Ignored   string `form:"-"`
+	}
+	in := wbiQuery{ProjectID: 1006027, ScreenID: 1029409, Count: 2, Ignored: "secret"}
+	encodedForm, err := MarshalForm(in)
+	if err != nil {
+		t.Fatalf("MarshalForm: %v", err)
+	}
+	if string(encodedForm) != "count=2&project_id=1006027&screen_id=1029409" {
+		t.Fatalf("MarshalForm = %q", string(encodedForm))
+	}
+
+	var decoded wbiQuery
+	if unmarshalErr := Form.Unmarshal(encodedForm, &decoded); unmarshalErr != nil {
+		t.Fatalf("Form.Unmarshal: %v", unmarshalErr)
+	}
+	if decoded.ProjectID != 1006027 || decoded.Count != 2 {
+		t.Fatalf("decoded form mismatch: %+v", decoded)
+	}
+
+	// Gzip + Zlib compression & zip-bomb bounded HTTP decompression.
+	plain := []byte(`{"code":0,"data":{"stock":88}}`)
+	gz, err := CompressGzip(plain)
+	if err != nil {
+		t.Fatalf("CompressGzip: %v", err)
+	}
+	ungz, err := DecompressHTTPBody("gzip", gz, 1024)
+	if err != nil || !bytes.Equal(ungz, plain) {
+		t.Fatalf("DecompressHTTPBody(gzip) failed: %v", err)
+	}
+	if _, bombErr := DecompressHTTPBody("gzip", gz, 10); !errx.IsCode(bombErr, errx.CodePlatformRejected) {
+		t.Fatalf("expected size limit rejection on small maxBytes, got %v", bombErr)
+	}
+
+	zl, err := CompressZlib(plain)
+	if err != nil {
+		t.Fatalf("CompressZlib: %v", err)
+	}
+	unzl, err := DecompressHTTPBody("deflate", zl, 1024)
+	if err != nil || !bytes.Equal(unzl, plain) {
+		t.Fatalf("DecompressHTTPBody(deflate/zlib) failed: %v", err)
+	}
+
+	// Streaming NDJSON round-trip.
+	var ndBuf bytes.Buffer
+	enc := NewNDJSONEncoder[wbiQuery](&ndBuf)
+	_ = enc.Encode(wbiQuery{ProjectID: 1, Count: 1})
+	_ = enc.Encode(wbiQuery{ProjectID: 2, Count: 3})
+
+	records, err := DecodeNDJSON[wbiQuery](&ndBuf)
+	if err != nil || len(records) != 2 || records[1].ProjectID != 2 {
+		t.Fatalf("DecodeNDJSON mismatch: %+v err=%v", records, err)
+	}
+}
 
 func TestFlexTypesAbsorbUpstreamQuirks(t *testing.T) {
 	type buyerItem struct {
@@ -24,9 +120,9 @@ func TestFlexTypesAbsorbUpstreamQuirks(t *testing.T) {
 		SKUCount  FlexInt64                 `json:"sku_count"`
 		HotSale   FlexBool                  `json:"hot_sale"`
 		SaleStart FlexTime                  `json:"sale_start"`
-		Extra     FlexObject[extraDetail]   `json:"extra"`      // PHP returns [] when empty!
-		Tags      FlexSlice[string]         `json:"tags"`       // Upstream returns single string instead of array!
-		Buyers    EmbeddedJSON[[]buyerItem] `json:"buyer_info"` // Double-encoded JSON string!
+		Extra     FlexObject[extraDetail]   `json:"extra"`
+		Tags      FlexSlice[string]         `json:"tags"`
+		Buyers    EmbeddedJSON[[]buyerItem] `json:"buyer_info"`
 	}
 
 	raw := `{
@@ -46,7 +142,6 @@ func TestFlexTypesAbsorbUpstreamQuirks(t *testing.T) {
 	if got.ProjectID.String() != "1006027" || got.SKUCount.Int64() != 12 || !got.HotSale.Bool() {
 		t.Fatalf("unexpected coerced primitives: %+v", got)
 	}
-	// 2026-10-01 20:00:00 UTC+8 == 2026-10-01 12:00:00 UTC.
 	wantUTC := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 	if !got.SaleStart.Time.Equal(wantUTC) {
 		t.Fatalf("FlexTime = %v, want %v", got.SaleStart.Time, wantUTC)
@@ -89,10 +184,9 @@ func TestCodeBookRiskHeaderErrorMappingAndDriftDetection(t *testing.T) {
 		Token string `json:"token"`
 	}
 
-	// 1. Risk voucher header intercepts immediately as CodeChallengeRequired.
 	riskHdr := make(http.Header)
 	riskHdr.Set("X-Bili-Gaia-Vvoucher", "voucher_xyz_123")
-	_, err := UnwrapEnvelope[prepDTO](cb, "order.prepare", &httpx.Response{
+	_, err := UnwrapEnvelope[prepDTO](cb, "order.prepare", RawHTTPResponse{
 		StatusCode: 200,
 		Headers:    riskHdr,
 		Body:       []byte(`{"code":0,"data":{}}`),
@@ -104,8 +198,7 @@ func TestCodeBookRiskHeaderErrorMappingAndDriftDetection(t *testing.T) {
 		t.Fatalf("expected captured gaia_vvoucher metadata, got %+v", e)
 	}
 
-	// 2. Known business code 100009 maps to CodeStockOut.
-	_, err = UnwrapEnvelope[prepDTO](cb, "order.prepare", &httpx.Response{
+	_, err = UnwrapEnvelope[prepDTO](cb, "order.prepare", RawHTTPResponse{
 		StatusCode: 200,
 		Body:       []byte(`{"errno":100009,"msg":"手慢了，票已售罄"}`),
 	})
@@ -113,14 +206,13 @@ func TestCodeBookRiskHeaderErrorMappingAndDriftDetection(t *testing.T) {
 		t.Fatalf("expected CodeStockOut, got %v", err)
 	}
 
-	// 3. Brand-new unknown business code 999888 records a DriftAnomaly once even if repeated!
 	for i := 0; i < 3; i++ {
-		_, err = UnwrapEnvelope[prepDTO](cb, "order.prepare", &httpx.Response{
+		_, unknownErr := UnwrapEnvelope[prepDTO](cb, "order.prepare", RawHTTPResponse{
 			StatusCode: 200,
 			Body:       []byte(`{"code":999888,"message":"brand new upstream rule"}`),
 		})
-		if !errx.IsCode(err, errx.CodePlatformRejected) {
-			t.Fatalf("expected fallback CodePlatformRejected, got %v", err)
+		if !errx.IsCode(unknownErr, errx.CodePlatformRejected) {
+			t.Fatalf("expected fallback CodePlatformRejected, got %v", unknownErr)
 		}
 	}
 
@@ -135,12 +227,11 @@ func TestCodeBookRiskHeaderErrorMappingAndDriftDetection(t *testing.T) {
 		t.Fatalf("expected deduplicated drift count=3 for 999888, got %+v", anomalies)
 	}
 
-	// 4. Server clock extraction from HTTP Date header.
 	sent := time.Date(2026, 9, 30, 12, 31, 42, 0, time.UTC)
 	recv := sent.Add(40 * time.Millisecond)
 	dateHdr := make(http.Header)
 	dateHdr.Set("Date", "Wed, 30 Sep 2026 12:31:43 GMT")
-	sample, ok := ExtractServerClockSample(&httpx.Response{
+	sample, ok := ExtractServerClockSample(RawHTTPResponse{
 		StatusCode: 200,
 		Headers:    dateHdr,
 		SentAt:     sent,

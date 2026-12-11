@@ -1,4 +1,4 @@
-package acl
+package codec
 
 import (
 	"slices"
@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// DriftKind classifies upstream contract anomalies observed by the Anti-Corruption Layer.
+// DriftKind classifies upstream contract anomalies observed during wire decoding.
 type DriftKind string
 
 const (
