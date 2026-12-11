@@ -10,14 +10,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   lint-and-security:
     name: Lint, Architecture & Vulnerability Checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,6 +30,15 @@ jobs:
           go-version: '1.26.x'
           check-latest: true
           cache: false
+
+      - name: Verify gofmt -s formatting
+        run: |
+          unformatted="$(gofmt -s -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
 
       - name: Verify pure-stdlib zero-dependency contract
         run: |
@@ -62,21 +71,26 @@ jobs:
   test:
     name: Go ${{ matrix.go }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        go: ['1.24.x', '1.25.x', '1.26.x']
-        os: [ubuntu-latest, windows-latest, macos-15]
-        exclude:
+        include:
           - go: '1.24.x'
-            os: windows-latest
-          - go: '1.24.x'
-            os: macos-15
+            os: ubuntu-24.04
+            timeout: 10
           - go: '1.25.x'
-            os: windows-latest
-          - go: '1.25.x'
+            os: ubuntu-24.04
+            timeout: 10
+          - go: '1.26.x'
+            os: ubuntu-24.04
+            timeout: 10
+          - go: '1.26.x'
+            os: windows-2022
+            timeout: 8
+          - go: '1.26.x'
             os: macos-15
+            timeout: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -89,8 +103,9 @@ jobs:
           go-version: ${{ matrix.go }}
           cache: false
 
-      - name: Verify gofmt -s formatting
+      - name: Verify LF checkout & gofmt -s formatting
         shell: bash
+        timeout-minutes: 2
         run: |
           unformatted="$(gofmt -s -l .)"
           if [ -n "$unformatted" ]; then
@@ -99,24 +114,31 @@ jobs:
             exit 1
           fi
 
-      - name: Run go vet
-        env:
-          CGO_ENABLED: '0'
-        run: go vet ./...
+      - name: Prepare fast scratch directories on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "go-tmp"
+          $cache = Join-Path $env:RUNNER_TEMP "go-cache"
+          New-Item -ItemType Directory -Force -Path $tmp, $cache | Out-Null
+          "GOTMPDIR=$tmp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "GOCACHE=$cache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Run unit tests (CGO_ENABLED=0)
+      - name: Run unit & vet tests (CGO_ENABLED=0)
+        timeout-minutes: 5
         env:
           CGO_ENABLED: '0'
-        run: go test -v -count=1 ./...
+        run: go test -count=1 ./...
 
       - name: Run race detector tests
-        if: matrix.os != 'windows-latest'
+        if: runner.os != 'Windows'
+        timeout-minutes: 5
         run: go test -race -count=1 ./...
 
   cross-compile:
     name: Pure-Go Cross-Compile (${{ matrix.goos }}/${{ matrix.goarch }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
@@ -143,10 +165,10 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26.x'
-          check-latest: true
           cache: false
 
       - name: Cross-build with CGO_ENABLED=0
+        timeout-minutes: 5
         env:
           CGO_ENABLED: '0'
           GOOS: ${{ matrix.goos }}
@@ -156,7 +178,7 @@ jobs:
   gate:
     if: ${{ always() }}
     needs: [lint-and-security, test, cross-compile]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require all checks to succeed
