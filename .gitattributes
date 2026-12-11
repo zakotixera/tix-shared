@@ -1,0 +1,10 @@
+# Enforce Unix LF line endings across all text/source files on every OS
+# so gofmt, golangci-lint, and bash scripts behave identically on Windows, macOS, and Linux.
+* text=auto eol=lf
+*.go text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+justfile text eol=lf
